@@ -1,8 +1,6 @@
 # Full stack docker-compose for the complete recommender system
 # This file brings together all three parts
 
-version: '3.8'
-
 services:
   # PostgreSQL with pgvector extension
   postgres:

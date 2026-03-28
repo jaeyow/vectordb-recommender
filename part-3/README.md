@@ -1,4 +1,5 @@
-# Part 3: Frontend UI
+
++# Part 3: Frontend UI
 
 A simple frontend to demonstrate the recommender system in action.
 

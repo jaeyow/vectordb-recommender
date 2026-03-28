@@ -37,9 +37,12 @@ def init_database(conn, embedding_dim: int = 64) -> None:
         # Enable pgvector extension
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
 
-        # Create user embeddings table
+        # Drop and recreate tables to ensure the embedding dimension is always correct
+        cur.execute("DROP TABLE IF EXISTS user_embeddings")
+        cur.execute("DROP TABLE IF EXISTS item_embeddings")
+
         cur.execute(f"""
-            CREATE TABLE IF NOT EXISTS user_embeddings (
+            CREATE TABLE user_embeddings (
                 user_id TEXT PRIMARY KEY,
                 user_idx INTEGER NOT NULL,
                 embedding VECTOR({embedding_dim}) NOT NULL,
@@ -47,9 +50,8 @@ def init_database(conn, embedding_dim: int = 64) -> None:
             )
         """)
 
-        # Create item embeddings table
         cur.execute(f"""
-            CREATE TABLE IF NOT EXISTS item_embeddings (
+            CREATE TABLE item_embeddings (
                 item_id TEXT PRIMARY KEY,
                 item_idx INTEGER NOT NULL,
                 embedding VECTOR({embedding_dim}) NOT NULL,
@@ -60,14 +62,14 @@ def init_database(conn, embedding_dim: int = 64) -> None:
         # Create HNSW indexes for fast similarity search
         # Using inner product (vector_ip_ops) for recommendation scoring
         cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_user_embeddings_hnsw
+            CREATE INDEX idx_user_embeddings_hnsw
             ON user_embeddings
             USING hnsw (embedding vector_ip_ops)
             WITH (m = 16, ef_construction = 64)
         """)
 
         cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_item_embeddings_hnsw
+            CREATE INDEX idx_item_embeddings_hnsw
             ON item_embeddings
             USING hnsw (embedding vector_ip_ops)
             WITH (m = 16, ef_construction = 64)

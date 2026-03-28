@@ -10,14 +10,13 @@ RUN apt-get update && apt-get install -y \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
+# Install uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# Copy application code and install dependencies
 COPY pyproject.toml ./
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -e .
-
-# Copy application code
 COPY src/ ./src/
+RUN uv pip install --system --no-cache .
 
 # Expose port
 EXPOSE 8000

@@ -25,8 +25,10 @@ class CometConfig:
 class ModelConfig:
     """Model hyperparameters."""
     factors: int = int(os.getenv("ALS_FACTORS", "64"))
-    regularization: float = float(os.getenv("ALS_REGULARIZATION", "0.01"))
+    regularization: float = float(os.getenv("ALS_REGULARIZATION", "0.1"))
     iterations: int = int(os.getenv("ALS_ITERATIONS", "20"))
+    alpha: float = float(os.getenv("ALS_ALPHA", "40"))
+    eval_metric: str = os.getenv("ALS_EVAL_METRIC", "hit_rate")
 
 
 @dataclass
@@ -41,11 +43,13 @@ class Config:
 
     def __post_init__(self):
         if self.confidence_weights is None:
+            # Gradient reflects increasing purchase intent, matching
+            # the original matrix_factorization_recommender methodology.
             self.confidence_weights = {
                 "view": 1.0,
-                "add_to_cart": 2.0,
-                "purchase": 4.0,
-                "wishlist": 1.5,
+                "wishlist": 2.0,
+                "add_to_cart": 3.0,
+                "purchase": 5.0,
             }
 
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """Download AWS Retail Demo Store data for the recommender system."""
 
-import os
 import random
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 # Data directory
@@ -12,15 +12,18 @@ DATA_DIR = Path(__file__).parent.parent / "data"
 
 
 def generate_synthetic_data(
-    n_users: int = 10000,
-    n_items: int = 500,
-    n_interactions: int = 100000,
+    n_users: int = 100000,
+    n_items: int = 2465,
+    n_interactions: int = 2000000,
     random_seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Generate synthetic retail interaction data.
+    Generate synthetic retail interaction data at the scale of the AWS Retail Demo Store.
 
-    This mimics the AWS Retail Demo Store data structure.
+    Generates realistic collaborative filtering signal by combining:
+    - Power-law item popularity (a small number of items dominate interactions)
+    - Per-user item affinity scores (users have graded preferences, not just category buckets)
+    - Realistic event-type distribution
 
     Args:
         n_users: Number of users
@@ -31,121 +34,145 @@ def generate_synthetic_data(
     Returns:
         Tuple of (interactions_df, products_df)
     """
+    rng = np.random.default_rng(random_seed)
     random.seed(random_seed)
 
-    # Event types with their relative frequencies
-    event_types = {
-        "view": 0.6,        # 60% of events are views
-        "add_to_cart": 0.2, # 20% are add to cart
-        "purchase": 0.1,    # 10% are purchases
-        "wishlist": 0.1,    # 10% are wishlist adds
-    }
-
-    # Generate product catalog
     categories = [
         "electronics", "clothing", "home", "sports", "books",
-        "toys", "beauty", "food", "automotive", "garden"
+        "toys", "beauty", "food", "automotive", "garden",
     ]
 
+    # --- Product catalog ---
     products = []
+    item_categories = []
     for i in range(n_items):
-        product = {
+        cat = random.choice(categories)
+        item_categories.append(cat)
+        products.append({
             "item_id": f"product_{i}",
             "name": f"Product {i}",
-            "category": random.choice(categories),
+            "category": cat,
             "price": round(random.uniform(9.99, 499.99), 2),
-            "description": f"This is a great product {i} for your needs.",
-        }
-        products.append(product)
-
+            "description": f"Product {i} for your needs.",
+        })
     products_df = pd.DataFrame(products)
 
-    # Generate user interactions
-    # Create user preference profiles (some users prefer certain categories)
-    user_preferences = {}
-    for user_id in range(n_users):
-        # Each user has 2-4 preferred categories
-        preferred = random.sample(categories, random.randint(2, 4))
-        user_preferences[f"user_{user_id}"] = preferred
+    # --- Item popularity: gentle power-law so all items get coverage ---
+    # Exponent 0.6 gives ~80:1 ratio between most and least popular item,
+    # ensuring all 2,465 items appear in interactions while still having
+    # a realistic long-tail distribution.
+    ranks = np.arange(1, n_items + 1, dtype=float)
+    item_popularity = 1.0 / (ranks ** 0.6)
+    item_popularity /= item_popularity.sum()
 
-    # Map items to categories for preference-based sampling
-    item_categories = {row["item_id"]: row["category"] for _, row in products_df.iterrows()}
-    category_items = {}
-    for item_id, cat in item_categories.items():
-        if cat not in category_items:
-            category_items[cat] = []
-        category_items[cat].append(item_id)
+    # --- User profiles: each user has a soft affinity per category ---
+    # Sample a Dirichlet per user so preferences sum to 1 but vary smoothly.
+    n_cats = len(categories)
+    # Concentration < 1 → sparse preferences (users tend to like a few categories)
+    user_cat_affinity = rng.dirichlet(np.full(n_cats, 0.3), size=n_users)  # (n_users, n_cats)
+
+    cat_to_idx = {c: i for i, c in enumerate(categories)}
+    item_cat_idx = np.array([cat_to_idx[c] for c in item_categories])  # (n_items,)
+
+    # Pre-compute per-user item weights: combine global popularity with category affinity
+    # This creates genuine collaborative signal — users with similar category profiles
+    # will converge on the same popular items, giving ALS something to learn.
+    # We work in chunks to avoid materialising the full (n_users × n_items) matrix.
+    CHUNK = 5000
+    event_types = ["view", "add_to_cart", "purchase", "wishlist"]
+    event_weights = [0.6, 0.2, 0.1, 0.1]
+
+    # Item-level affinity: each user has 15-30 "favourite" items they interact with heavily.
+    # 75% of a user's interactions come from favourites, 25% from category+popularity.
+    # This creates the user-item co-occurrence patterns that ALS learns best from.
+    N_FAVOURITES_MIN = 15
+    N_FAVOURITES_MAX = 30
+    FAVOURITE_FRACTION = 0.75
 
     interactions = []
-    for _ in range(n_interactions):
-        user_id = f"user_{random.randint(0, n_users - 1)}"
+    interactions_per_user = n_interactions // n_users
+    remainder = n_interactions - interactions_per_user * n_users
 
-        # 70% chance to pick from preferred categories
-        if random.random() < 0.7:
-            preferred_cats = user_preferences[user_id]
-            category = random.choice(preferred_cats)
-            if category in category_items:
-                item_id = random.choice(category_items[category])
-            else:
-                item_id = f"product_{random.randint(0, n_items - 1)}"
-        else:
-            item_id = f"product_{random.randint(0, n_items - 1)}"
+    for start in range(0, n_users, CHUNK):
+        end = min(start + CHUNK, n_users)
+        chunk_users = np.arange(start, end)
+        chunk_affinity = user_cat_affinity[start:end]  # (chunk, n_cats)
 
-        # Select event type based on distribution
-        event_type = random.choices(
-            list(event_types.keys()),
-            weights=list(event_types.values()),
-        )[0]
+        # Per-item weight for this chunk of users: (chunk, n_items)
+        cat_weights_per_item = chunk_affinity[:, item_cat_idx]  # (chunk, n_items)
+        combined = cat_weights_per_item * item_popularity[np.newaxis, :]  # broadcast
+        # Normalise each user's distribution
+        row_sums = combined.sum(axis=1, keepdims=True)
+        combined /= row_sums
 
-        interaction = {
-            "user_id": user_id,
-            "item_id": item_id,
-            "event_type": event_type,
-            "timestamp": pd.Timestamp.now() - pd.Timedelta(days=random.randint(0, 365)),
-        }
-        interactions.append(interaction)
+        for local_idx, user_idx in enumerate(chunk_users):
+            n = interactions_per_user + (1 if user_idx < remainder else 0)
+            if n == 0:
+                continue
+
+            item_probs = combined[local_idx]
+
+            # Sample a sparse set of favourite items drawn from this user's category-weighted
+            # distribution, then boost them so they dominate the user's interaction history.
+            n_favs = int(rng.integers(N_FAVOURITES_MIN, N_FAVOURITES_MAX + 1))
+            favourite_items = rng.choice(n_items, size=n_favs, replace=False, p=item_probs)
+
+            # Build a blended distribution: 75% mass on favourites (uniform over them),
+            # 25% mass from the category+popularity background distribution.
+            fav_probs = np.zeros(n_items)
+            fav_probs[favourite_items] = 1.0 / n_favs
+            blended = FAVOURITE_FRACTION * fav_probs + (1 - FAVOURITE_FRACTION) * item_probs
+            blended /= blended.sum()  # re-normalise for floating-point safety
+
+            chosen_items = rng.choice(n_items, size=n, p=blended)
+            chosen_events = rng.choice(event_types, size=n, p=event_weights)
+
+            for item_idx, event in zip(chosen_items, chosen_events):
+                interactions.append({
+                    "user_id": f"user_{user_idx}",
+                    "item_id": f"product_{item_idx}",
+                    "event_type": event,
+                    "timestamp": pd.Timestamp.now() - pd.Timedelta(days=int(rng.integers(0, 365))),
+                })
 
     interactions_df = pd.DataFrame(interactions)
-
     return interactions_df, products_df
 
 
 def download_retail_demo_store_data():
     """
-    Download data from AWS Retail Demo Store.
+    Generate synthetic data at the scale of the AWS Retail Demo Store dataset
+    (100K users, 2,465 items, 800K interactions) with realistic collaborative
+    filtering signal.
 
-    For simplicity, we generate synthetic data that mimics the structure.
-    In a real scenario, you would download from:
+    To use the real dataset instead, download from:
     https://github.com/aws-samples/retail-demo-store
     """
-    print("Generating synthetic retail data (mimicking AWS Retail Demo Store)...")
-    print("For production, replace with actual Retail Demo Store data download.")
+    print("Generating synthetic retail data...")
+    print("(100K users, 2,465 items, 2M interactions — ~20 interactions/user)")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Generate data
-    interactions_df, products_df = generate_synthetic_data(
-        n_users=10000,
-        n_items=500,
-        n_interactions=100000,
-    )
+    interactions_df, products_df = generate_synthetic_data()
 
-    # Save to CSV
     interactions_path = DATA_DIR / "interactions.csv"
     products_path = DATA_DIR / "products.csv"
 
     interactions_df.to_csv(interactions_path, index=False)
     products_df.to_csv(products_path, index=False)
 
-    print(f"Saved {len(interactions_df)} interactions to {interactions_path}")
-    print(f"Saved {len(products_df)} products to {products_path}")
+    n_users = interactions_df['user_id'].nunique()
+    n_items = interactions_df['item_id'].nunique()
+    avg_per_user = len(interactions_df) / n_users
 
-    # Print summary statistics
+    print(f"\nSaved {len(interactions_df)} interactions to {interactions_path}")
+    print(f"Saved {len(products_df)} products to {products_path}")
     print("\nData Summary:")
-    print(f"  Users: {interactions_df['user_id'].nunique()}")
-    print(f"  Items: {interactions_df['item_id'].nunique()}")
+    print(f"  Users: {n_users}")
+    print(f"  Items: {n_items}")
     print(f"  Interactions: {len(interactions_df)}")
-    print(f"\nEvent type distribution:")
+    print(f"  Avg interactions/user: {avg_per_user:.1f}")
+    print("\nEvent type distribution:")
     print(interactions_df["event_type"].value_counts(normalize=True).to_string())
 
 

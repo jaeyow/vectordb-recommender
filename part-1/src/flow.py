@@ -1,9 +1,10 @@
 """Metaflow pipeline for training the recommender system."""
 
 import json
+import os
 from pathlib import Path
 
-from comet_ml import Experiment
+from comet_ml import ExistingExperiment, Experiment
 from metaflow import FlowSpec, Parameter, step
 
 from config import get_config
@@ -47,19 +48,31 @@ class RecommenderTrainingFlow(FlowSpec):
     factors = Parameter(
         "factors",
         help="Number of latent factors (embedding dimension)",
-        default=64,
+        default=int(os.getenv("ALS_FACTORS", "200")),
     )
 
     regularization = Parameter(
         "regularization",
         help="L2 regularization parameter",
-        default=0.01,
+        default=float(os.getenv("ALS_REGULARIZATION", "0.1")),
     )
 
     iterations = Parameter(
         "iterations",
         help="Number of ALS iterations",
-        default=20,
+        default=int(os.getenv("ALS_ITERATIONS", "100")),
+    )
+
+    alpha = Parameter(
+        "alpha",
+        help="Confidence scaling factor for ALS (Hu et al.: c_ui = 1 + alpha * r_ui)",
+        default=float(os.getenv("ALS_ALPHA", "40.0")),
+    )
+
+    eval_metric = Parameter(
+        "eval_metric",
+        help="Evaluation metric: 'map' for MAP@K (rank-sensitive) or 'hit_rate' for Hit Rate@K (rank-agnostic)",
+        default=os.getenv("ALS_EVAL_METRIC", "hit_rate"),
     )
 
     test_fraction = Parameter(
@@ -74,29 +87,42 @@ class RecommenderTrainingFlow(FlowSpec):
         default="data",
     )
 
+    def _get_experiment(self):
+        """Reconnect to the Comet experiment for this run, or None if not configured."""
+        if not self.comet_experiment_key:
+            return None
+        return ExistingExperiment(
+            api_key=self.config.comet.api_key,
+            previous_experiment=self.comet_experiment_key,
+        )
+
     @step
     def start(self):
         """Initialize configuration and Comet experiment."""
         self.config = get_config()
 
-        # Initialize Comet experiment
+        # Initialize Comet experiment — store only the key, not the object (unpicklable)
         if self.config.comet.api_key:
-            self.experiment = Experiment(
+            experiment = Experiment(
                 api_key=self.config.comet.api_key,
                 project_name=self.config.comet.project_name,
                 workspace=self.config.comet.workspace,
             )
-            self.experiment.set_name("recommender-training")
+            experiment.set_name("recommender-training")
 
             # Log parameters
-            self.experiment.log_parameters({
+            experiment.log_parameters({
                 "factors": self.factors,
                 "regularization": self.regularization,
                 "iterations": self.iterations,
+                "alpha": self.alpha,
                 "test_fraction": self.test_fraction,
             })
+
+            self.comet_experiment_key = experiment.get_key()
+            experiment.flush()
         else:
-            self.experiment = None
+            self.comet_experiment_key = None
             print("Warning: Comet API key not set, skipping experiment tracking")
 
         print(f"Starting training pipeline with {self.factors} factors")
@@ -114,12 +140,14 @@ class RecommenderTrainingFlow(FlowSpec):
         print(f"Unique items: {self.interactions['item_id'].nunique()}")
 
         # Log to Comet
-        if self.experiment:
-            self.experiment.log_metrics({
+        experiment = self._get_experiment()
+        if experiment:
+            experiment.log_metrics({
                 "n_interactions": len(self.interactions),
                 "n_users": self.interactions["user_id"].nunique(),
                 "n_items": self.interactions["item_id"].nunique(),
             })
+            experiment.flush()
 
         self.next(self.prepare_matrix)
 
@@ -165,20 +193,22 @@ class RecommenderTrainingFlow(FlowSpec):
 
         # Split into train/test
         print(f"Splitting data (test fraction: {self.test_fraction})")
-        self.train_matrix, self.test_matrix = train_test_split(
+        self.train_matrix, self.test_dict = train_test_split(
             self.full_matrix,
             test_fraction=self.test_fraction,
         )
 
         print(f"Train interactions: {self.train_matrix.nnz}")
-        print(f"Test interactions: {self.test_matrix.nnz}")
+        print(f"Users with held-out items: {len(self.test_dict)}")
 
-        if self.experiment:
-            self.experiment.log_metrics({
+        experiment = self._get_experiment()
+        if experiment:
+            experiment.log_metrics({
                 "matrix_sparsity": sparsity,
                 "train_interactions": self.train_matrix.nnz,
-                "test_interactions": self.test_matrix.nnz,
+                "n_test_users": len(self.test_dict),
             })
+            experiment.flush()
 
         self.next(self.train_model)
 
@@ -192,6 +222,7 @@ class RecommenderTrainingFlow(FlowSpec):
             factors=self.factors,
             regularization=self.regularization,
             iterations=self.iterations,
+            alpha=self.alpha,
         )
 
         print("Model training complete")
@@ -200,21 +231,23 @@ class RecommenderTrainingFlow(FlowSpec):
 
     @step
     def evaluate(self):
-        """Evaluate model using MAP@K."""
+        """Evaluate model using hit rate or MAP@K."""
         print("Evaluating model")
-
         self.metrics = evaluate_model(
             self.model,
             self.train_matrix,
-            self.test_matrix,
+            self.test_dict,
             k_values=[5, 10, 20],
+            metric=self.eval_metric,
         )
 
         for metric, value in self.metrics.items():
             print(f"{metric}: {value:.4f}")
 
-        if self.experiment:
-            self.experiment.log_metrics(self.metrics)
+        experiment = self._get_experiment()
+        if experiment:
+            experiment.log_metrics(self.metrics)
+            experiment.flush()
 
         self.next(self.store_embeddings)
 
@@ -223,7 +256,7 @@ class RecommenderTrainingFlow(FlowSpec):
         """Extract embeddings and store in pgvector."""
         print("Extracting embeddings from model")
 
-        # Get embeddings
+        # Get ALS embeddings
         user_embeddings = get_user_embeddings(self.model)
         item_embeddings = get_item_embeddings(self.model)
 
@@ -253,8 +286,10 @@ class RecommenderTrainingFlow(FlowSpec):
         print(f"Stored {stats['n_users']} user embeddings")
         print(f"Stored {stats['n_items']} item embeddings")
 
-        if self.experiment:
-            self.experiment.log_metrics(stats)
+        experiment = self._get_experiment()
+        if experiment:
+            experiment.log_metrics(stats)
+            experiment.flush()
 
         conn.close()
 
@@ -267,12 +302,14 @@ class RecommenderTrainingFlow(FlowSpec):
         print(f"Final metrics: {self.metrics}")
 
         # Log model to Comet
-        if self.experiment:
+        experiment = self._get_experiment()
+        if experiment:
             # Save model info as JSON
             model_info = {
                 "factors": self.factors,
                 "regularization": self.regularization,
                 "iterations": self.iterations,
+                "alpha": self.alpha,
                 "n_users": len(self.idx_to_user),
                 "n_items": len(self.idx_to_item),
                 "metrics": self.metrics,
@@ -282,8 +319,8 @@ class RecommenderTrainingFlow(FlowSpec):
             with open(model_info_path, "w") as f:
                 json.dump(model_info, f, indent=2)
 
-            self.experiment.log_asset(str(model_info_path), "model_info.json")
-            self.experiment.end()
+            experiment.log_asset(str(model_info_path), "model_info.json")
+            experiment.end()
 
             print("Experiment logged to Comet ML")
 

@@ -13,12 +13,8 @@ This part covers building the training pipeline for the recommender system.
 ## Setup
 
 ```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # or `venv\Scripts\activate` on Windows
-
-# Install dependencies
-pip install -e .
+# Create virtual environment and install dependencies
+uv sync
 
 # Set up environment variables
 cp .env.example .env
@@ -41,17 +37,19 @@ COMET_WORKSPACE=your_workspace
 # Model parameters
 ALS_FACTORS=64
 ALS_REGULARIZATION=0.01
-ALS_ITERATIONS=20
+ALS_ITERATIONS=200
+ALS_ALPHA=40
+ALS_EVAL_METRIC=hit_rate
 ```
 
 ## Running the Pipeline
 
 ```bash
 # Download the data first
-python scripts/download_data.py
+uv run python scripts/download_data.py
 
 # Run the Metaflow pipeline
-python src/flow.py run
+uv run python src/flow.py run
 ```
 
 ## Pipeline Steps
@@ -60,6 +58,6 @@ python src/flow.py run
 2. **load_data** - Load interaction data
 3. **prepare_matrix** - Build sparse user-item matrix
 4. **train_model** - Train ALS with hyperparameters
-5. **evaluate** - Calculate MAP@K metrics
+5. **evaluate** - Calculate Hit Rate@K or MAP@K metrics (configurable via `ALS_EVAL_METRIC`)
 6. **store_embeddings** - Save vectors to pgvector
 7. **end** - Register model in Comet

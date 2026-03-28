@@ -1,6 +1,7 @@
 """Data loader for AWS Retail Demo Store dataset."""
 
 import json
+import random
 from pathlib import Path
 from typing import Tuple
 
@@ -137,48 +138,54 @@ def build_interaction_matrix(
 
 
 def train_test_split(
-    matrix: csr_matrix, test_fraction: float = 0.2, random_state: int = 42
-) -> Tuple[csr_matrix, csr_matrix]:
+    matrix: csr_matrix,
+    test_fraction: float = 0.2,
+    random_state: int = 42,
+    min_interactions: int = 2,
+) -> Tuple[csr_matrix, dict]:
     """
-    Split interaction matrix into train and test sets.
+    Split interaction matrix into train and test sets using per-user masking.
 
-    Randomly masks a fraction of non-zero entries for testing.
+    For each user, holds out max(1, floor(test_fraction * n_interactions)) items,
+    guaranteeing every user with enough history has at least one held-out item.
+    Users with fewer than min_interactions are kept entirely in training.
 
     Args:
-        matrix: Full interaction matrix
-        test_fraction: Fraction of interactions to hold out
+        matrix: Full user-item interaction matrix
+        test_fraction: Fraction of each user's interactions to hold out
         random_state: Random seed for reproducibility
+        min_interactions: Users with fewer interactions are skipped (kept in train only)
 
     Returns:
-        Tuple of (train_matrix, test_matrix)
+        Tuple of (train_matrix, test_dict) where test_dict maps
+        user_idx -> set of held-out item indices
     """
     np.random.seed(random_state)
 
-    # Get non-zero entries
-    rows, cols = matrix.nonzero()
-    data = np.array(matrix[rows, cols]).flatten()
+    train_matrix = matrix.copy()
+    test_dict = {}
 
-    # Randomly select entries for test set
-    n_interactions = len(rows)
-    n_test = int(n_interactions * test_fraction)
+    for user_idx in range(matrix.shape[0]):
+        item_indices = matrix.getrow(user_idx).indices
 
-    test_indices = np.random.choice(n_interactions, size=n_test, replace=False)
-    train_mask = np.ones(n_interactions, dtype=bool)
-    train_mask[test_indices] = False
+        if len(item_indices) < min_interactions:
+            continue
 
-    # Build train matrix
-    train_matrix = csr_matrix(
-        (data[train_mask], (rows[train_mask], cols[train_mask])),
-        shape=matrix.shape,
-    )
+        n_hold_out = max(1, int(np.floor(test_fraction * len(item_indices))))
 
-    # Build test matrix
-    test_matrix = csr_matrix(
-        (data[~train_mask], (rows[~train_mask], cols[~train_mask])),
-        shape=matrix.shape,
-    )
+        # Keep at least min_interactions in training
+        if len(item_indices) - n_hold_out < min_interactions:
+            n_hold_out = len(item_indices) - min_interactions
 
-    return train_matrix, test_matrix
+        if n_hold_out < 1:
+            continue
+
+        held_out = np.random.choice(item_indices, size=n_hold_out, replace=False)
+        test_dict[user_idx] = set(held_out.tolist())
+        train_matrix[user_idx, held_out] = 0
+
+    train_matrix.eliminate_zeros()
+    return train_matrix, test_dict
 
 
 def save_mappings(

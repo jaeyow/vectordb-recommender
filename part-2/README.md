@@ -33,12 +33,8 @@ docker-compose down
 ## Local Development
 
 ```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -e ".[dev]"
+# Create virtual environment and install dependencies (including dev extras)
+uv sync --extra dev
 
 # Set up environment variables
 cp .env.example .env
